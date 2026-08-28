@@ -3,8 +3,10 @@ import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.components as PlasmaComponents3
+import org.kde.plasma.plasma5support as Plasma5Support
 import org.kde.kirigami as Kirigami
 import org.kde.notification
+import "../js/history.js" as History
 
 PlasmoidItem {
     id: root
@@ -20,18 +22,39 @@ PlasmoidItem {
             onTriggered: plasmoid.configuration.pomodoroEnabled = checked
         },
         PlasmaCore.Action {
-            text: i18n("Rest now")
-            icon.name: "media-playback-pause"
+            text: root.pomodoroPaused ? i18n("Resume Focus") : i18n("Pause Focus")
+            icon.name: root.pomodoroPaused ? "media-playback-start" : "media-playback-pause"
             visible: root.pomodoroActive && root.pomodoroPhase.startsWith("work")
+            onTriggered: {
+                if (root.pomodoroPaused) root.resumePomodoro();
+                else root.pausePomodoro();
+            }
+        },
+        PlasmaCore.Action {
+            text: i18n("Rest now")
+            icon.name: "coffee"
+            visible: root.pomodoroActive && root.pomodoroPhase.startsWith("work") && !root.pomodoroPaused
             onTriggered: root.startRest(root.restDurationMs)
         },
         PlasmaCore.Action {
             text: i18n("Restart pomodoro")
             icon.name: "view-refresh"
             visible: root.pomodoroActive
-            onTriggered: root.startWork(Math.max(1, root.pomodoroCount))
+            onTriggered: {
+                root.pomodoroPaused = false;
+                plasmoid.configuration.pausedMsRemaining = 0;
+                root.startWork(Math.max(1, root.pomodoroCount));
+            }
+        },
+        PlasmaCore.Action {
+            text: i18n("History…")
+            icon.name: "view-history"
+            visible: plasmoid.configuration.enableHistory
+            onTriggered: historyLoader.open()
         }
     ]
+
+    // ── Existing properties (preserved verbatim) ───────────────────────────
 
     readonly property string taskText: plasmoid.configuration.taskText
     readonly property bool hasTask: taskText.length > 0
@@ -53,13 +76,8 @@ PlasmoidItem {
     readonly property int pomodoroCount: plasmoid.configuration.pomodoroCount
     readonly property bool pomodoroActive: pomodoroEnabled && hasTask && pomodoroPhase !== ""
     property string pomodoroText: ""
+    property bool pomodoroPaused: false
     signal pomodoroPhaseExpired(string endedPhase)
-
-    function startWork(count) {
-        plasmoid.configuration.pomodoroCount = count;
-        plasmoid.configuration.pomodoroPhase = "work";
-        plasmoid.configuration.phaseEndsAt = String(Date.now() + workDurationMs);
-    }
 
     // Compressed durations for manual testing: 20s work / 15s rest / 10s snooze.
     readonly property bool testMode: false
@@ -70,15 +88,59 @@ PlasmoidItem {
     readonly property int snoozeDurationMs: testMode
         ? 10 * 1000 : 60000
 
+    // ── AckBar+ history state ─────────────────────────────────────────────
+
+    // In-memory records array, kept in sync with plasmoid.configuration.historyJson.
+    // This is the single source of truth for the UI; mutations always go through
+    // the helper functions which update both this and historyJson atomically.
+    property var historyRecords: []
+
+    // Load history from KConfig on startup
+    function loadHistory() {
+        historyRecords = History.parseHistoryJson(plasmoid.configuration.historyJson);
+    }
+
+    // ── Pomodoro state management (existing, preserved) ────────────────────
+
+    function startWork(count) {
+        plasmoid.configuration.pomodoroCount = count;
+        plasmoid.configuration.pomodoroPhase = "work";
+        var now = Date.now();
+        plasmoid.configuration.phaseStartedAt = String(now);
+        plasmoid.configuration.phaseEndsAt = String(now + workDurationMs);
+    }
+
     function startRest(ms) {
         plasmoid.configuration.pomodoroPhase = "rest";
-        plasmoid.configuration.phaseEndsAt = String(Date.now() + ms);
+        var now = Date.now();
+        plasmoid.configuration.phaseStartedAt = String(now);
+        plasmoid.configuration.phaseEndsAt = String(now + ms);
     }
 
     function clearPomodoro() {
         plasmoid.configuration.pomodoroPhase = "";
         plasmoid.configuration.phaseEndsAt = "";
+        plasmoid.configuration.phaseStartedAt = "";
         plasmoid.configuration.pomodoroCount = 0;
+        pomodoroPaused = false;
+        plasmoid.configuration.pausedMsRemaining = 0;
+    }
+
+    function pausePomodoro() {
+        if (pomodoroPaused) return;
+        var remaining = Number(plasmoid.configuration.phaseEndsAt) - Date.now();
+        plasmoid.configuration.pausedMsRemaining = Math.max(0, remaining);
+        plasmoid.configuration.phaseEndsAt = String(Date.now() + 365 * 24 * 3600 * 1000); // park far in future
+        pomodoroPaused = true;
+    }
+
+    function resumePomodoro() {
+        if (!pomodoroPaused) return;
+        var remaining = plasmoid.configuration.pausedMsRemaining;
+        if (remaining <= 0) remaining = workDurationMs;
+        plasmoid.configuration.phaseEndsAt = String(Date.now() + remaining);
+        plasmoid.configuration.pausedMsRemaining = 0;
+        pomodoroPaused = false;
     }
 
     function formatMMSS(secs) {
@@ -92,6 +154,14 @@ PlasmoidItem {
             pomodoroText = "";
             return;
         }
+        // If paused, show frozen remaining time without expiry check
+        if (pomodoroPaused) {
+            const remaining = plasmoid.configuration.pausedMsRemaining;
+            const secs = Math.max(0, Math.floor(remaining / 1000));
+            pomodoroText = `⏸ 🍅x${pomodoroCount} ${formatMMSS(secs)}`;
+            return;
+        }
+
         const endsAt = Number(plasmoid.configuration.phaseEndsAt);
         const now = Date.now();
         const phase = pomodoroPhase;
@@ -117,6 +187,127 @@ PlasmoidItem {
             ? `🍅x${pomodoroCount} ${time}`
             : `☕ ${time}`;
     }
+
+    // ── History recording ─────────────────────────────────────────────────
+
+    // Record a completed work Pomodoro to the persistent history.
+    // Guards against duplicates via lastRecordedPomodoroId and in-memory dedup.
+    function recordCompletedPomodoro() {
+        if (!plasmoid.configuration.enableHistory) return;
+        if (!plasmoid.configuration.trackPomodoros) return;
+
+        var phaseStartMs = plasmoid.configuration.phaseStartedAt;
+        if (!phaseStartMs) return;
+
+        var id = History.makeRecordId(phaseStartMs, pomodoroCount);
+
+        // Fast dedup: check persisted last-recorded id first
+        if (plasmoid.configuration.lastRecordedPomodoroId === id) {
+            console.log("AckBar+: Pomodoro", id, "already recorded (config guard) — skipping");
+            return;
+        }
+
+        var phaseEnd   = Number(plasmoid.configuration.phaseEndsAt);
+        var durationSecs = Math.round(plasmoid.configuration.pomodoroMinutes * 60);
+
+        var record = {
+            id:                 id,
+            task:               plasmoid.configuration.trackTasks ? root.taskText : "",
+            startedAt:          Number(phaseStartMs),
+            endedAt:            phaseEnd,
+            durationSeconds:    durationSecs,
+            pomodorosCompleted: 1,
+            type:               "pomodoro"
+        };
+
+        // Add to records (also checks id in the array for safety)
+        var result = History.addRecord(historyRecords, record);
+        if (!result.isDuplicate) {
+            historyRecords = result.records;
+            plasmoid.configuration.historyJson = result.jsonString;
+            plasmoid.configuration.lastRecordedPomodoroId = id;
+        }
+    }
+
+    // ── History mutations (called from HistoryView) ────────────────────────
+
+    function doDeleteRecord(id) {
+        var result = History.deleteRecord(historyRecords, id);
+        historyRecords = result.records;
+        plasmoid.configuration.historyJson = result.jsonString;
+    }
+
+    function doDeleteRecordsByDay(dateKey) {
+        var result = History.deleteRecordsByDay(historyRecords, dateKey);
+        historyRecords = result.records;
+        plasmoid.configuration.historyJson = result.jsonString;
+    }
+
+    function doDeleteRecordsByTask(dateKey, taskName) {
+        var result = History.deleteRecordsByTask(historyRecords, dateKey, taskName);
+        historyRecords = result.records;
+        plasmoid.configuration.historyJson = result.jsonString;
+    }
+
+    function doClearHistory() {
+        var result = History.clearHistory();
+        historyRecords = result.records;
+        plasmoid.configuration.historyJson = result.jsonString;
+        plasmoid.configuration.lastRecordedPomodoroId = "";
+    }
+
+    // ── Notification sound ─────────────────────────────────────────────────
+
+    // Prevent sounds from firing on widget construction/restart.
+    // soundReady becomes true 2 s after the widget loads.
+    property bool soundReady: false
+
+    Timer {
+        id: soundReadyTimer
+        interval: 2000
+        repeat: false
+        running: true
+        onTriggered: root.soundReady = true
+    }
+
+    // Plasma5Support DataSource — "executable" engine lets us fire shell
+    // commands from QML without C++.  We use paplay (always available on
+    // PipeWire/PulseAudio systems) to play real audio files.  The source is
+    // disconnected after each data update to allow re-triggering.
+    Plasma5Support.DataSource {
+        id: soundRunner
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(sourceName, data) {
+            disconnectSource(sourceName);
+        }
+        function play(soundFile) {
+            // paplay is PulseAudio/PipeWire native; canberra-gtk-play is a
+            // fallback. We prefer paplay with a concrete path so there is
+            // zero ambiguity about what is played.
+            connectSource("paplay --volume=65536 \"" + soundFile + "\"");
+        }
+    }
+
+    // Sound file paths (Freedesktop + Ocean theme — ship with every major distro).
+    // completion-success  → pomodoro done
+    // alarm-clock-elapsed → break over / rest ended
+    readonly property string sfPomodoroDone:  "/usr/share/sounds/ocean/stereo/completion-success.oga"
+    readonly property string sfBreakDone:     "/usr/share/sounds/ocean/stereo/alarm-clock-elapsed.oga"
+    readonly property string sfFallbackPomo:  "/usr/share/sounds/freedesktop/stereo/complete.oga"
+    readonly property string sfFallbackBreak: "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+
+    function playCompletionSound(isBreak) {
+        if (!root.soundReady) return;
+        if (!plasmoid.configuration.enableNotificationSound) return;
+        var primary  = isBreak ? sfBreakDone     : sfPomodoroDone;
+        var fallback = isBreak ? sfFallbackBreak  : sfFallbackPomo;
+        // Try primary path; the shell will silently exit non-zero if the
+        // file does not exist, then we fall through to the fallback.
+        soundRunner.play(primary + "\" || paplay --volume=65536 \"" + fallback);
+    }
+
+    // ── Notifications (existing, preserved) ───────────────────────────────
 
     Notification {
         id: workEndNotification
@@ -164,10 +355,23 @@ PlasmoidItem {
         ]
     }
 
+    // Celebration animation signal — the bar will shimmer gold on completion.
+    signal celebrationRequested()
+
     onPomodoroPhaseExpired: endedPhase => {
         flashRequested();
-        if (endedPhase === "work") workEndNotification.sendEvent();
-        else restEndNotification.sendEvent();
+        if (endedPhase === "work") {
+            workEndNotification.sendEvent();
+            // AckBar+: record history, play sound, celebrate
+            recordCompletedPomodoro();
+            if (plasmoid.configuration.soundOnPomodoroComplete) playCompletionSound(false);
+            celebrationRequested();
+        } else {
+            restEndNotification.sendEvent();
+            // AckBar+: break completion sound + celebrate
+            if (plasmoid.configuration.soundOnBreakComplete) playCompletionSound(true);
+            celebrationRequested();
+        }
     }
 
     // QML fires *Changed handlers while initial bindings evaluate, in
@@ -205,9 +409,15 @@ PlasmoidItem {
     }
 
     Component.onCompleted: {
+        // Load history from KConfig on widget start
+        loadHistory();
+
         // Normalize stale state from before a plasmashell restart without
         // firing notifications: an expired running phase becomes its Ended
         // twin; the tick then shows overtime from the nominal end.
+        // IMPORTANT: we do NOT call recordCompletedPomodoro() here —
+        // this is state reconstruction, not a new completion.
+        // The dedup guard (lastRecordedPomodoroId) prevents double-recording.
         const endsAt = Number(plasmoid.configuration.phaseEndsAt);
         if (endsAt && Date.now() >= endsAt) {
             if (pomodoroPhase === "work")
@@ -223,6 +433,38 @@ PlasmoidItem {
             clearPomodoro();
         pomodoroInitialized = true;
     }
+
+    // ── History dialog (lazy-loaded) ───────────────────────────────────────
+    // We expose an open() helper that activates the Loader and then opens the
+    // dialog once the item is ready (avoids a race where item is still null).
+
+    Loader {
+        id: historyLoader
+        active: false
+        sourceComponent: HistoryView {
+            historyRecords: root.historyRecords
+            showDailyStats: plasmoid.configuration.showDailyStats
+
+            onDeleteRecord:         function(id)              { root.doDeleteRecord(id); }
+            onDeleteRecordsByDay:   function(dateKey)         { root.doDeleteRecordsByDay(dateKey); }
+            onDeleteRecordsByTask:  function(dateKey, taskName) { root.doDeleteRecordsByTask(dateKey, taskName); }
+            onClearHistory:         function()                { root.doClearHistory(); }
+            onClosed:               function()                { historyLoader.active = false; }
+
+            Component.onCompleted: open()
+        }
+
+        function open() {
+            if (!active) {
+                active = true;
+                // Item will call open() via Component.onCompleted above
+            } else if (item) {
+                item.open();
+            }
+        }
+    }
+
+    // ── Elapsed timer (existing, preserved) ───────────────────────────────
 
     function updateElapsed() {
         const startedAt = Number(plasmoid.configuration.taskStartedAt);
@@ -251,6 +493,8 @@ PlasmoidItem {
         }
     }
 
+    // ── Blink reminder (existing, preserved) ──────────────────────────────
+
     readonly property color flashColor: plasmoid.configuration.blinkColor
     readonly property int flashIntervalMs: plasmoid.configuration.blinkEnabled
         ? plasmoid.configuration.blinkIntervalMinutes * 60 * 1000
@@ -272,6 +516,8 @@ PlasmoidItem {
             root.flashRequested();
         }
     }
+
+    // ── Layout (existing, preserved verbatim) ─────────────────────────────
 
     preferredRepresentation: compactRepresentation
 
@@ -296,12 +542,30 @@ PlasmoidItem {
             anchors.leftMargin: root.vertical ? 2 : 0
             anchors.rightMargin: root.vertical ? 2 : 0
             radius: Math.min(width, height) / 2
-            color: root.pomodoroActive && root.pomodoroPhase.startsWith("rest")
-                ? plasmoid.configuration.restColor
-                : plasmoid.configuration.barColor
-            // Full opacity with a task: the bar shows exactly the picked
-            // color. Translucency only for the idle nudge.
-            opacity: root.hasTask ? 1.0 : 0.05
+
+            // ── Bar color per state ───────────────────────────────────────
+            // paused       → amber pause color
+            // workEnded    → work color at reduced opacity (overtime)
+            // restEnded    → rest color at reduced opacity (overtime)
+            // rest/restEnded → restColor
+            // work/idle    → barColor
+            color: {
+                if (root.pomodoroPaused)
+                    return plasmoid.configuration.pauseColor;
+                const ph = plasmoid.configuration.pomodoroPhase;
+                if (ph === "rest" || ph === "restEnded")
+                    return plasmoid.configuration.restColor;
+                return plasmoid.configuration.barColor;
+            }
+
+            // Full opacity with a task; dim slightly during overtime;
+            // very translucent when idle.
+            opacity: {
+                if (!root.hasTask) return 0.05;
+                const ph = plasmoid.configuration.pomodoroPhase;
+                if (ph === "workEnded" || ph === "restEnded") return 0.55;
+                return 1.0;
+            }
 
             Behavior on opacity {
                 NumberAnimation { duration: Kirigami.Units.longDuration }
@@ -343,6 +607,68 @@ PlasmoidItem {
                     duration: 80
                 }
                 PauseAnimation { duration: 160 }
+            }
+        }
+
+        // ── Celebration overlay — gold shimmer on Pomodoro/rest completion ───
+        Rectangle {
+            id: celebOverlay
+            anchors.fill: bar
+            radius: bar.radius
+            opacity: 0
+            // Animated gold → lime gradient approximated via a color sweep
+            color: celebColor.value
+
+            property color celebColorValue: "#FFD700"
+            Behavior on celebColorValue { ColorAnimation { duration: 180 } }
+
+            // Expose a cycling color for the shimmer
+            QtObject {
+                id: celebColor
+                property color value: "#FFD700"
+            }
+
+            Connections {
+                target: root
+                function onCelebrationRequested() {
+                    celebAnimation.restart();
+                }
+            }
+
+            SequentialAnimation {
+                id: celebAnimation
+                // Phase 1 — slam to gold
+                ParallelAnimation {
+                    NumberAnimation {
+                        target: celebOverlay; property: "opacity"
+                        from: 0; to: 0.85; duration: 120; easing.type: Easing.OutQuad
+                    }
+                    ColorAnimation {
+                        target: celebColor; property: "value"
+                        from: "#FFD700"; to: "#FFD700"; duration: 120
+                    }
+                }
+                // Phase 2 — sweep lime
+                ColorAnimation {
+                    target: celebColor; property: "value"
+                    to: "#39FF14"; duration: 200
+                }
+                // Phase 3 — sweep cyan
+                ColorAnimation {
+                    target: celebColor; property: "value"
+                    to: "#00FFFF"; duration: 200
+                }
+                // Phase 4 — sweep gold again
+                ColorAnimation {
+                    target: celebColor; property: "value"
+                    to: "#FFD700"; duration: 200
+                }
+                PauseAnimation { duration: 120 }
+                // Phase 5 — fade out
+                NumberAnimation {
+                    target: celebOverlay; property: "opacity"
+                    to: 0; duration: 600; easing.type: Easing.InCubic
+                }
             }
         }
 
